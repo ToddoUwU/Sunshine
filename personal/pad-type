@@ -1,0 +1,368 @@
+#!/usr/bin/python3 -I
+"""pad-type [--only VID:PID] [--xtest-display :N] -- COMMAND...: run COMMAND (a game) and, while it runs, let a
+controller type text into it with a letter picker. For text boxes in games with no on-screen keyboard (Morrowind's
+character name), played from the couch over Moonlight, which has no keyboard on a Google TV.
+
+  LB+RB together   start typing mode (types "A" straight away, so the game's text box shows it is on)
+  D-pad up/down    next / previous character in the current slot (hold to repeat)
+  D-pad right      keep this character, start the next slot (starts at "a")
+  D-pad left       delete the current character, go back to the previous one
+  Y or X           upper / lower case of the current character
+  A                done: leave typing mode and press Enter
+  B or LB+RB       leave typing mode without pressing Enter
+Characters: a-z, space, apostrophe, hyphen.
+
+While typing mode is on, every controller is grabbed (EVIOCGRAB), so the game sees none of these presses; outside it
+nothing is grabbed and this only listens. The mode switches on the release of the buttons that changed it, so the game
+never sees half a button press. Keys are typed through a uinput keyboard (US layout), so they reach whatever window has
+focus: the game.
+
+Every controller counts except Steam's virtual copies of real ones (28de:11ff) and anything in
+SDL_GAMECONTROLLER_IGNORE_DEVICES. --only limits it to one VID:PID (tests). --xtest-display types into that X display
+with XTest instead of uinput (tests, so nothing reaches the real desktop).
+Log: ~/.local/state/pad-type.log
+"""
+import argparse
+import ctypes
+import os
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+from evdev import InputDevice, UInput, ecodes, list_devices
+
+CHARACTERS = "abcdefghijklmnopqrstuvwxyz '-"
+# Hold-to-repeat timing for D-pad up/down, chosen for feel (first couch test 2026-11-26 decides whether it stays).
+REPEAT_DELAY_SECONDS = 0.45
+REPEAT_INTERVAL_SECONDS = 0.12
+POLL_SECONDS = 1 / 125
+DEVICE_RESCAN_SECONDS = 2
+OWN_DEVICE_NAME = "pad-type keyboard"
+LOG_PATH = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "pad-type.log")
+
+BUTTON_NAMES = {
+    ecodes.BTN_SOUTH: "a", ecodes.BTN_EAST: "b", ecodes.BTN_NORTH: "x", ecodes.BTN_WEST: "y",
+    ecodes.BTN_TL: "lb", ecodes.BTN_TR: "rb",
+}
+
+
+def log(message):
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as log_file:
+            log_file.write(time.strftime("%F %T ") + message + "\n")
+    except OSError:
+        pass
+
+
+class TypingSession:
+    """The letter picker. Takes button presses, returns what to type: ("char", c), ("backspace",), ("enter",)."""
+
+    def __init__(self):
+        self.slots = []  # characters already in the text box, as typed by this session
+
+    def start(self):
+        self.slots = ["A"]
+        return [("char", "A")]
+
+    def _replace_current(self, new_character):
+        self.slots[-1] = new_character
+        return [("backspace",), ("char", new_character)]
+
+    def step(self, direction):
+        """direction +1 = next character, -1 = previous; keeps the current case."""
+        if not self.slots:
+            self.slots.append("a")
+            return [("char", "a")]
+        current = self.slots[-1]
+        index = CHARACTERS.index(current.lower())
+        new_character = CHARACTERS[(index + direction) % len(CHARACTERS)]
+        if current.isupper():
+            new_character = new_character.upper()
+        return self._replace_current(new_character)
+
+    def toggle_case(self):
+        if not self.slots or not self.slots[-1].isalpha():
+            return []
+        current = self.slots[-1]
+        return self._replace_current(current.lower() if current.isupper() else current.upper())
+
+    def next_slot(self):
+        self.slots.append("a")
+        return [("char", "a")]
+
+    def delete(self):
+        if not self.slots:
+            return []
+        self.slots.pop()
+        return [("backspace",)]
+
+
+class UInputTyper:
+    """Types through a virtual keyboard; the compositor sends it to the focused window."""
+
+    SPECIAL_KEYS = {" ": ecodes.KEY_SPACE, "'": ecodes.KEY_APOSTROPHE, "-": ecodes.KEY_MINUS}
+
+    def __init__(self):
+        letters = [getattr(ecodes, f"KEY_{letter.upper()}") for letter in "abcdefghijklmnopqrstuvwxyz"]
+        keys = letters + list(self.SPECIAL_KEYS.values()) + [
+            ecodes.KEY_LEFTSHIFT, ecodes.KEY_BACKSPACE, ecodes.KEY_ENTER]
+        self.device = UInput({ecodes.EV_KEY: keys}, name=OWN_DEVICE_NAME)
+
+    def _tap(self, key, shift=False):
+        if shift:
+            self.device.write(ecodes.EV_KEY, ecodes.KEY_LEFTSHIFT, 1)
+        self.device.write(ecodes.EV_KEY, key, 1)
+        self.device.syn()
+        self.device.write(ecodes.EV_KEY, key, 0)
+        if shift:
+            self.device.write(ecodes.EV_KEY, ecodes.KEY_LEFTSHIFT, 0)
+        self.device.syn()
+        time.sleep(0.01)  # some toolkits drop key events that arrive in the same instant
+
+    def type(self, action):
+        kind = action[0]
+        if kind == "backspace":
+            self._tap(ecodes.KEY_BACKSPACE)
+        elif kind == "enter":
+            self._tap(ecodes.KEY_ENTER)
+        else:
+            character = action[1]
+            key = self.SPECIAL_KEYS.get(character) or getattr(ecodes, f"KEY_{character.upper()}")
+            self._tap(key, shift=character.isupper())
+
+    def close(self):
+        self.device.close()
+
+
+class XTestTyper:
+    """Types into one X display with XTest (tests: a headless gamescope's Xwayland, never the real desktop)."""
+
+    KEYSYM_NAMES = {" ": "space", "'": "apostrophe", "-": "minus"}
+
+    def __init__(self, display_name):
+        self.x11 = ctypes.CDLL("libX11.so.6")
+        self.xtest = ctypes.CDLL("libXtst.so.6")
+        self.x11.XOpenDisplay.restype = ctypes.c_void_p
+        self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.x11.XStringToKeysym.restype = ctypes.c_ulong
+        self.x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        self.x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+        self.x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        self.x11.XFlush.argtypes = [ctypes.c_void_p]
+        self.xtest.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        self.display = self.x11.XOpenDisplay(display_name.encode())
+        if not self.display:
+            raise SystemExit(f"cannot open X display {display_name}")
+
+    def _keycode(self, keysym_name):
+        return self.x11.XKeysymToKeycode(self.display, self.x11.XStringToKeysym(keysym_name.encode()))
+
+    def _tap(self, keysym_name, shift=False):
+        shift_code = self._keycode("Shift_L")
+        key_code = self._keycode(keysym_name)
+        if shift:
+            self.xtest.XTestFakeKeyEvent(self.display, shift_code, 1, 0)
+        self.xtest.XTestFakeKeyEvent(self.display, key_code, 1, 0)
+        self.xtest.XTestFakeKeyEvent(self.display, key_code, 0, 0)
+        if shift:
+            self.xtest.XTestFakeKeyEvent(self.display, shift_code, 0, 0)
+        self.x11.XFlush(self.display)
+        time.sleep(0.01)
+
+    def type(self, action):
+        kind = action[0]
+        if kind == "backspace":
+            self._tap("BackSpace")
+        elif kind == "enter":
+            self._tap("Return")
+        else:
+            character = action[1]
+            self._tap(self.KEYSYM_NAMES.get(character, character.lower()), shift=character.isupper())
+
+    def close(self):
+        pass
+
+
+def ignored_device_ids():
+    ids = {(0x28DE, 0x11FF)}
+    for item in os.environ.get("SDL_GAMECONTROLLER_IGNORE_DEVICES", "").split(","):
+        try:
+            vendor, product = item.strip().split("/")
+            ids.add((int(vendor, 16), int(product, 16)))
+        except ValueError:
+            pass
+    return ids
+
+
+def parse_device_id(text):
+    vendor, product = text.split(":")
+    return int(vendor, 16), int(product, 16)
+
+
+class PadType:
+    def __init__(self, typer, only_device_id):
+        self.typer = typer
+        self.only_device_id = only_device_id
+        self.skipped_ids = ignored_device_ids()
+        self.devices = {}  # path -> InputDevice
+        self.held_buttons = set()  # button names held on any controller
+        self.typing = False
+        self.grabbed = False
+        self.session = TypingSession()
+        self.pending = None  # what to do once the buttons that triggered it are all released
+        self.combo_armed = False
+        self.held_direction = None  # "up"/"down" for hold-to-repeat
+        self.next_repeat_at = 0.0
+        self.last_scan = 0.0
+
+    # --- devices ---
+    def scan_devices(self):
+        for path in list_devices():
+            if path in self.devices:
+                continue
+            try:
+                device = InputDevice(path)
+                capabilities = device.capabilities(absinfo=False)
+                device_id = (device.info.vendor, device.info.product)
+                wanted = (device.name != OWN_DEVICE_NAME and device_id not in self.skipped_ids
+                          and (self.only_device_id is None or device_id == self.only_device_id)
+                          and ecodes.BTN_SOUTH in capabilities.get(ecodes.EV_KEY, [])
+                          and ecodes.ABS_X in capabilities.get(ecodes.EV_ABS, []))
+                if not wanted:
+                    device.close()
+                    continue
+                self.devices[path] = device
+                if self.grabbed:
+                    device.grab()
+                log(f"controller: {device.name} ({device_id[0]:04x}:{device_id[1]:04x}) {path}")
+            except OSError:
+                pass
+
+    def set_grab(self, grab):
+        for device in self.devices.values():
+            try:
+                device.grab() if grab else device.ungrab()
+            except OSError:
+                pass
+        self.grabbed = grab
+
+    # --- typing ---
+    def emit(self, actions):
+        for action in actions:
+            self.typer.type(action)
+
+    def enter_typing(self):
+        self.typing = True
+        self.set_grab(True)
+        log("typing mode on")
+        self.emit(self.session.start())
+
+    def leave_typing(self, press_enter):
+        self.typing = False
+        self.held_direction = None
+        self.set_grab(False)
+        typed = "".join(self.session.slots)
+        log(f"typing mode off ({'enter' if press_enter else 'no enter'}), typed {typed!r}")
+        if press_enter:
+            self.emit([("enter",)])
+
+    def on_button(self, name, pressed):
+        if pressed:
+            self.held_buttons.add(name)
+        else:
+            self.held_buttons.discard(name)
+        if {"lb", "rb"} <= self.held_buttons:
+            self.combo_armed = True
+        if not pressed and self.combo_armed and not ({"lb", "rb"} & self.held_buttons):
+            self.combo_armed = False
+            self.pending = ("leave", False) if self.typing else ("enter",)
+        if self.typing and pressed:
+            if name == "a":
+                self.pending = ("leave", True)
+            elif name == "b":
+                self.pending = ("leave", False)
+            elif name in ("x", "y"):
+                self.emit(self.session.toggle_case())
+        if self.pending and not self.held_buttons:
+            pending, self.pending = self.pending, None
+            if pending[0] == "enter":
+                self.enter_typing()
+            else:
+                self.leave_typing(press_enter=pending[1])
+
+    def on_hat(self, axis_code, value):
+        if not self.typing:
+            return
+        if axis_code == ecodes.ABS_HAT0Y:
+            if value == 0:
+                self.held_direction = None
+                return
+            self.held_direction = "up" if value < 0 else "down"
+            self.emit(self.session.step(-1 if value > 0 else 1))
+            self.next_repeat_at = time.monotonic() + REPEAT_DELAY_SECONDS
+        elif axis_code == ecodes.ABS_HAT0X and value != 0:
+            self.emit(self.session.next_slot() if value > 0 else self.session.delete())
+
+    def repeat_tick(self):
+        if self.typing and self.held_direction and time.monotonic() >= self.next_repeat_at:
+            self.emit(self.session.step(1 if self.held_direction == "up" else -1))
+            self.next_repeat_at = time.monotonic() + REPEAT_INTERVAL_SECONDS
+
+    def run(self, stop_event):
+        while not stop_event.is_set():
+            now = time.monotonic()
+            if now - self.last_scan > DEVICE_RESCAN_SECONDS:
+                self.last_scan = now
+                self.scan_devices()
+            descriptors = [device.fd for device in self.devices.values()]
+            ready = select.select(descriptors, [], [], POLL_SECONDS)[0] if descriptors else []
+            if not descriptors:
+                time.sleep(POLL_SECONDS)
+            for path, device in list(self.devices.items()):
+                if device.fd not in ready:
+                    continue
+                try:
+                    for event in device.read():
+                        if event.type == ecodes.EV_KEY and event.code in BUTTON_NAMES and event.value in (0, 1):
+                            self.on_button(BUTTON_NAMES[event.code], event.value == 1)
+                        elif event.type == ecodes.EV_ABS and event.code in (ecodes.ABS_HAT0X, ecodes.ABS_HAT0Y):
+                            self.on_hat(event.code, event.value)
+                except OSError:  # unplugged (a stream ended)
+                    log(f"controller gone: {path}")
+                    device.close()
+                    del self.devices[path]
+            self.repeat_tick()
+        if self.grabbed:
+            self.set_grab(False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--only", type=parse_device_id, help="only this controller, VID:PID in hex (tests)")
+    parser.add_argument("--xtest-display", help="type into this X display with XTest instead of uinput (tests)")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    arguments = parser.parse_args()
+    command = arguments.command[1:] if arguments.command[:1] == ["--"] else arguments.command
+    if not command:
+        parser.error("no COMMAND given")
+
+    typer = XTestTyper(arguments.xtest_display) if arguments.xtest_display else UInputTyper()
+    child = subprocess.Popen(command)
+    for signal_number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signal_number, lambda number, frame: child.send_signal(number))
+    log(f"start: {' '.join(command)[:200]}")
+    stop_event = threading.Event()
+    threading.Thread(target=lambda: (child.wait(), stop_event.set()), daemon=True).start()
+    try:
+        PadType(typer, arguments.only).run(stop_event)
+    finally:
+        typer.close()
+    log(f"stop: exit {child.returncode}")
+    sys.exit(child.returncode if child.returncode is not None and child.returncode >= 0 else 1)
+
+
+if __name__ == "__main__":
+    main()

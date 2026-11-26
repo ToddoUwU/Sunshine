@@ -1,0 +1,147 @@
+#!/usr/bin/python3 -I
+"""Tests for pad-type's letter picker and button logic, with a stand-in text box: no real devices are opened.
+  personal/test-pad-type     prints PASS/FAIL per check, exits non-zero on any failure
+"""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+from evdev import ecodes
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+loader = importlib.machinery.SourceFileLoader("pad_type", os.path.join(HERE, "pad-type"))
+spec = importlib.util.spec_from_loader("pad_type", loader)
+pad_type = importlib.util.module_from_spec(spec)
+loader.exec_module(pad_type)
+pad_type.log = lambda message: None  # keep the real log clean
+
+failures = 0
+
+
+def check(description, condition):
+    global failures
+    print(("PASS " if condition else "FAIL ") + description)
+    if not condition:
+        failures += 1
+
+
+class TextBox:
+    """Stands in for both the typer and the game's text box: applies what would be typed."""
+
+    def __init__(self):
+        self.text = ""
+        self.enters = 0
+
+    def type(self, action):
+        if action[0] == "char":
+            self.text += action[1]
+        elif action[0] == "backspace":
+            self.text = self.text[:-1]
+        elif action[0] == "enter":
+            self.enters += 1
+
+    def close(self):
+        pass
+
+
+def make_pad_type():
+    box = TextBox()
+    tool = pad_type.PadType(box, only_device_id=None)
+    tool.set_grab = lambda grab: setattr(tool, "grabbed", grab)  # no real devices
+    return tool, box
+
+
+def press(tool, name):
+    tool.on_button(name, True)
+    tool.on_button(name, False)
+
+
+def combo(tool):
+    tool.on_button("lb", True)
+    tool.on_button("rb", True)
+    tool.on_button("lb", False)
+    tool.on_button("rb", False)
+
+
+def dpad(tool, direction, times=1):
+    axis = ecodes.ABS_HAT0Y if direction in ("up", "down") else ecodes.ABS_HAT0X
+    value = -1 if direction in ("up", "left") else 1
+    for _ in range(times):
+        tool.on_hat(axis, value)
+        tool.on_hat(axis, 0)
+
+
+# Letter picker on its own.
+session = pad_type.TypingSession()
+box = TextBox()
+for action in session.start():
+    box.type(action)
+check("start types a capital A", box.text == "A")
+for action in session.step(-1):
+    box.type(action)
+check("previous from A wraps to the last character (hyphen)", box.text == "-")
+for action in session.toggle_case():
+    box.type(action)
+check("case toggle ignores non-letters", box.text == "-")
+
+# Typing "Todd" the way a player would, then A.
+tool, box = make_pad_type()
+press(tool, "a")
+check("A outside typing mode types nothing", box.text == "" and box.enters == 0 and not tool.typing)
+combo(tool)
+check("LB+RB starts typing mode and grabs the controllers", tool.typing and tool.grabbed and box.text == "A")
+dpad(tool, "up", 19)  # A -> T
+dpad(tool, "right")
+dpad(tool, "up", 14)  # a -> o
+dpad(tool, "right")
+dpad(tool, "up", 3)  # a -> d
+dpad(tool, "right")
+dpad(tool, "up", 3)
+check("D-pad builds Todd in the text box", box.text == "Todd")
+dpad(tool, "right")
+dpad(tool, "up", 25)  # a -> z
+press(tool, "y")
+check("Y upper-cases the current letter", box.text == "ToddZ")
+dpad(tool, "left")
+check("D-pad left deletes the current letter", box.text == "Todd")
+press(tool, "a")
+check("A leaves typing mode, presses Enter once, releases the grab",
+      not tool.typing and not tool.grabbed and box.enters == 1 and box.text == "Todd")
+
+# Leaving without Enter.
+tool, box = make_pad_type()
+combo(tool)
+press(tool, "b")
+check("B leaves typing mode without Enter", not tool.typing and box.enters == 0)
+combo(tool)
+combo(tool)
+check("LB+RB again leaves typing mode without Enter", not tool.typing and box.enters == 0)
+
+# The switch waits until every button that caused it is released.
+tool, box = make_pad_type()
+tool.on_button("lb", True)
+tool.on_button("rb", True)
+tool.on_button("lb", False)
+check("typing mode does not start while RB is still held", not tool.typing)
+tool.on_button("rb", False)
+check("typing mode starts once both are released", tool.typing)
+tool.on_button("a", True)
+check("A press alone does not leave yet", tool.typing)
+tool.on_button("a", False)
+check("A release leaves typing mode", not tool.typing and box.enters == 1)
+
+# Hold-to-repeat.
+tool, box = make_pad_type()
+combo(tool)
+tool.on_hat(ecodes.ABS_HAT0Y, -1)  # hold up
+tool.next_repeat_at = 0
+tool.repeat_tick()
+tool.next_repeat_at = 0
+tool.repeat_tick()
+tool.on_hat(ecodes.ABS_HAT0Y, 0)
+tool.next_repeat_at = 0
+tool.repeat_tick()
+check("holding up repeats; releasing stops", box.text == "D")
+
+sys.exit(1 if failures else 0)
